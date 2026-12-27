@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================
-//  config.h - Dalek ESP32 unified firmware - V0.56
+//  config.h - Dalek ESP32 unified firmware - V0.58
 //
 //  Edit pin assignments, thresholds and motor flags here.
 //
@@ -127,6 +127,11 @@
 // =============================================================
 //  DFPLAYER FILES
 // =============================================================
+
+// Eyestalk animation times
+#define FADE_TIME_MS            1000UL  // one fade up or down
+#define PULSE_TIME_MS           1000UL  // one half of the idle pulse
+#define PULSE_MIN_BRIGHTNESS      20
 
 #define SND_FOLDER                   10
 #define SND_EXTERMINATE              1

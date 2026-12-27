@@ -1,5 +1,5 @@
 // =============================================================
-//  main.cpp  -  Dalek ESP32 unified firmware - V0.57
+//  main.cpp  -  Dalek ESP32 unified firmware - V0.58
 //
 //  Consolidates four separate Arduinos into one ESP32:
 //    - dalek_WiFi.ino   (ESP-01)    -> WiFiServer + web UI
@@ -37,7 +37,7 @@
 #include "esp_system.h"
 #include "config.h"
 
-static constexpr const char* FIRMWARE_VERSION = "V0.57";
+static constexpr const char* FIRMWARE_VERSION = "V0.58";
 
 // V0.52 WiFi/OTA state
 static bool otaStarted = false;
@@ -71,6 +71,7 @@ volatile long rightCM = 999, centerCM = 999, leftCM = 999;
 // Mode flags (written Core 1, read both cores)
 volatile bool displayMode  = true;
 volatile bool soundEnabled = true;
+static bool soundBeforeDisplayOff = true;  // restored with the display
 volatile int  volume       = DEFAULT_VOLUME;
 
 // =============================================================
@@ -553,11 +554,20 @@ enum DomeState {
 };
 
 static DomeState  domeState    = DOME_BOOT;
-static int        fadeBrightness = 0;
 static CRGB       fadeColor;
 static unsigned long domeStateStart = 0;
 static int        paletteIdx   = 0;
 static int        paletteRound = 0;
+
+static void showEye(uint8_t brightness) {
+    FastLED.setBrightness(brightness);
+    FastLED.show();
+}
+
+static void eyeOff() {
+    domeState = DOME_IDLE;
+    showEye(0);
+}
 
 // Call once per loop() iteration; advances whatever animation is active.
 // Returns true while an animation is in progress (blocks new events).
@@ -570,52 +580,56 @@ bool updateDomeFSM() {
             return false;   // ready for next event
 
         // ---- fade up (used for stay-away / exterminate / stalkBlue) ----
-        case DOME_FADE_UP:
-            fadeBrightness += 3;
-            if (fadeBrightness >= 255) { fadeBrightness = 255; domeState = DOME_HOLD; domeStateStart = now; }
-            FastLED.setBrightness(fadeBrightness);
-            FastLED.show();
+        case DOME_FADE_UP: {
+            unsigned long t = now - domeStateStart;
+            if (t >= FADE_TIME_MS) {
+                showEye(255);
+                domeState = DOME_HOLD; domeStateStart = now;
+            } else {
+                showEye(255UL * t / FADE_TIME_MS);
+            }
             return true;
+        }
 
         // ---- hold for 2 s then fade down ----
         case DOME_HOLD:
-            if (now - domeStateStart >= 2000) { domeState = DOME_FADE_DOWN; }
+            if (now - domeStateStart >= 2000) { domeState = DOME_FADE_DOWN; domeStateStart = now; }
             return true;
 
         // ---- fade down then go idle ----
-        case DOME_FADE_DOWN:
-            fadeBrightness -= 3;
-            if (fadeBrightness <= 0) {
-                fadeBrightness = 0;
-                FastLED.setBrightness(0);
-                FastLED.show();
+        case DOME_FADE_DOWN: {
+            unsigned long t = now - domeStateStart;
+            if (t >= FADE_TIME_MS) {
+                showEye(0);
                 domeState = DOME_IDLE;
                 return false;
             }
-            FastLED.setBrightness(fadeBrightness);
-            FastLED.show();
+            showEye(255 - 255UL * t / FADE_TIME_MS);
             return true;
+        }
 
         // ---- eyestalk pulse (dim then bright) ----
-        case DOME_PULSE_DOWN:
-            fadeBrightness -= 3;
-            if (fadeBrightness <= 20) { fadeBrightness = 20; domeState = DOME_PULSE_UP; }
-            FastLED.setBrightness(fadeBrightness);
-            FastLED.show();
+        case DOME_PULSE_DOWN: {
+            unsigned long t = now - domeStateStart;
+            if (t >= PULSE_TIME_MS) {
+                showEye(PULSE_MIN_BRIGHTNESS);
+                domeState = DOME_PULSE_UP; domeStateStart = now;
+            } else {
+                showEye(255 - (255UL - PULSE_MIN_BRIGHTNESS) * t / PULSE_TIME_MS);
+            }
             return true;
+        }
 
-        case DOME_PULSE_UP:
-            fadeBrightness += 3;
-            if (fadeBrightness >= 255) {
-                fadeBrightness = 255;
-                FastLED.setBrightness(255);
-                FastLED.show();
+        case DOME_PULSE_UP: {
+            unsigned long t = now - domeStateStart;
+            if (t >= PULSE_TIME_MS) {
+                showEye(255);
                 domeState = DOME_IDLE;
                 return false;
             }
-            FastLED.setBrightness(fadeBrightness);
-            FastLED.show();
+            showEye(PULSE_MIN_BRIGHTNESS + (255UL - PULSE_MIN_BRIGHTNESS) * t / PULSE_TIME_MS);
             return true;
+        }
 
         // ---- boot animation (RWY flash for BOOT_DELAY_MS) ----
         case DOME_BOOT: {
@@ -665,16 +679,26 @@ bool updateDomeFSM() {
 // Helpers to kick off an animation
 void startFadeEvent(CRGB color) {
     leds[0] = color;
-    fadeBrightness = 0;
+    domeStateStart = millis();
     domeState = DOME_FADE_UP;
 }
 
 void startPulse() {
     leds[0] = CRGB::Blue;
-    fadeBrightness = 255;
+    domeStateStart = millis();
     domeState = DOME_PULSE_DOWN;
 }
 
+void changeVolume(int delta) {
+    bool available;
+    portENTER_CRITICAL(&cmdMux);
+    volume = constrain(volume + delta, 0, 30);
+    available = dfplayerAvailable;
+    portEXIT_CRITICAL(&cmdMux);
+    if (available) mp3.volume(volume);
+}
+
+// Every sound sets its own volume, so a loud one never "sticks".
 void playSound(int track) {
     bool se, available;
     portENTER_CRITICAL(&cmdMux);
@@ -685,6 +709,7 @@ void playSound(int track) {
     if (!se || !available) return;
     if (track < 1 || track > 255) return;
 
+    mp3.volume(track == SND_EXTERMINATE ? SND_EXTERMINATE_VOLUME : volume);
     mp3.playFolder(SND_FOLDER, track);
 
     portENTER_CRITICAL(&cmdMux);
@@ -758,7 +783,7 @@ void processDFPlayerEvents() {
 void processDomeCmd(int& prevCmd, int& boredCount,
                     unsigned long& lastBored, unsigned long& lastPulse)
 {
-    // Don't interrupt a running animation (except volume which is instant)
+    // Don't interrupt a running animation
     bool busy = updateDomeFSM();
 
     int cmd;
@@ -766,25 +791,14 @@ void processDomeCmd(int& prevCmd, int& boredCount,
     cmd = domeCmd;
     portEXIT_CRITICAL(&cmdMux);
 
-    // Volume is always handled immediately regardless of animation state
-    if (cmd == 16) {
-        bool available;
-        portENTER_CRITICAL(&cmdMux); available = dfplayerAvailable; portEXIT_CRITICAL(&cmdMux);
-        if (volume < 30) { volume++; if (available) mp3.volumeUp(); }
-        DBGLN("Volume UP");
-        setDomeCmd(prevCmd);
-        return;
-    }
-    if (cmd == 17) {
-        bool available;
-        portENTER_CRITICAL(&cmdMux); available = dfplayerAvailable; portEXIT_CRITICAL(&cmdMux);
-        if (volume > 0) { volume--; if (available) mp3.volumeDown(); }
-        DBGLN("Volume DOWN");
-        setDomeCmd(prevCmd);
-        return;
-    }
-
     if (busy || cmd == prevCmd) return;
+
+    // Display off: discard events instead of queueing them.
+    if (!displayMode) {
+        setDomeCmd(10);
+        prevCmd = 10;
+        return;
+    }
 
     switch (cmd) {
         case 10:
@@ -794,24 +808,16 @@ void processDomeCmd(int& prevCmd, int& boredCount,
             break;
 
         case 11:  // stay away
-            if (displayMode) {
-                DBGLN("Stay Away!!");
-                bool available;
-                portENTER_CRITICAL(&cmdMux); available = dfplayerAvailable; portEXIT_CRITICAL(&cmdMux);
-                if (available) mp3.volume(volume);
-                startFadeEvent(CRGB::White);
-                playSound(SND_STAY_AWAY);
-                lastBored = millis();
-                setDomeCmd(10);
-                prevCmd = 10;
-            }
+            DBGLN("Stay Away!!");
+            startFadeEvent(CRGB::White);
+            playSound(SND_STAY_AWAY);
+            lastBored = millis();
+            setDomeCmd(10);
+            prevCmd = 10;
             break;
 
         case 12:  // exterminate
             DBGLN("Exterminate!!");
-            bool available;
-            portENTER_CRITICAL(&cmdMux); available = dfplayerAvailable; portEXIT_CRITICAL(&cmdMux);
-            if (available) mp3.volume(30);
             startFadeEvent(CRGB::Red);
             playSound(SND_EXTERMINATE);
             lastBored = millis();
@@ -819,34 +825,6 @@ void processDomeCmd(int& prevCmd, int& boredCount,
             prevCmd = 10;
             break;
 
-        case 14:
-            soundEnabled = false;
-            DBGLN("Sound OFF");
-            prevCmd = cmd;
-            break;
-
-        case 15:
-            soundEnabled = true;
-            DBGLN("Sound ON");
-            prevCmd = cmd;
-            break;
-
-        case 18:
-            displayMode = true;
-            DBGLN("Display mode ON");
-            prevCmd = cmd;
-            break;
-
-        case 19:
-            displayMode = false;
-            domeState = DOME_IDLE;
-            fadeBrightness = 0;
-            FastLED.clear();
-            FastLED.setBrightness(0);
-            FastLED.show();
-            DBGLN("Display mode OFF");
-            prevCmd = cmd;
-            break;
     }
 }
 
@@ -974,6 +952,7 @@ button:disabled{opacity:.45;cursor:not-allowed;transform:none}
 .mp3-controls input{width:100%;border:1px solid var(--line);border-radius:9px;background:#08120e;color:var(--text);font-family:'Orbitron',monospace;font-size:20px;text-align:center;padding:8px}
 .mp3-controls button{margin:0}
 .play-btn{border-color:var(--on)!important}
+.estop{width:100%;margin:0 0 14px;padding:20px;font-size:22px;font-weight:800;letter-spacing:3px;background:#b00020!important;border-color:#ff3344!important;color:#fff}
 .stop-btn{border-color:var(--off)!important}
 .media-icon{display:inline-block;vertical-align:-2px;margin-right:9px;position:relative;width:0;height:0}
 .media-play{border-top:9px solid transparent;border-bottom:9px solid transparent;border-left:14px solid currentColor}
@@ -990,6 +969,8 @@ button:disabled{opacity:.45;cursor:not-allowed;transform:none}
 <div class="wrap">
   <h1>!! EXTERMINATE !!</h1>
   <div class="subtitle">DALEK COMMAND &nbsp;|&nbsp; <span id="version">---</span></div>
+
+  <button class="estop" onclick="cmd('/movement/off')">STOP MOTOREN</button>
 
   <div class="grid">
     <div class="card">
@@ -1127,14 +1108,20 @@ function sensor(id, stateId, value){
   }
 }
 
+let noticeUntil=0;
+function note(text, ms){
+  noticeUntil=Date.now()+ms;
+  document.getElementById('notice').textContent=text;
+}
+
 async function cmd(u){
   try{
     const r=await fetch(u,{headers:{'X-Token':token},cache:'no-store'});
     if(!r.ok) throw new Error((await r.text())||('HTTP '+r.status));
-    document.getElementById('notice').textContent='Commando uitgevoerd';
+    note('Commando uitgevoerd',2000);
     await poll();
   }catch(e){
-    document.getElementById('notice').textContent='Commando mislukt: '+e.message;
+    note('Commando mislukt: '+e.message,6000);
   }
 }
 
@@ -1142,7 +1129,7 @@ async function playTrack(track){
   const input=document.getElementById('trackInput');
   if(track===undefined) track=Number(input.value);
   if(!Number.isInteger(track) || track<1 || track>255){
-    document.getElementById('notice').textContent='Track moet 1-255 zijn';
+    note('Track moet 1-255 zijn',4000);
     return;
   }
   input.value=track;
@@ -1186,7 +1173,7 @@ async function poll(){
     const conn=document.getElementById('connection');
     conn.textContent=d.wifi?'ONLINE':'OFFLINE';
     conn.className=d.wifi?'ok':'down';
-    document.getElementById('notice').textContent='LIVE';
+    if(Date.now()>noticeUntil) document.getElementById('notice').textContent='LIVE';
   }catch(e){
     document.getElementById('connection').textContent='OFFLINE';
     document.getElementById('connection').className='down';
@@ -1239,11 +1226,17 @@ void setupWebRoutes() {
         if(!checkToken()) return;
         bool dm; portENTER_CRITICAL(&cmdMux); dm=displayMode; portEXIT_CRITICAL(&cmdMux);
         if(dm){
-            portENTER_CRITICAL(&cmdMux); displayMode=false; motorRunning=false; soundEnabled=false; portEXIT_CRITICAL(&cmdMux);
-            setMotorCmd(2); setDomeCmd(14);
+            stopSound();
+            portENTER_CRITICAL(&cmdMux);
+            soundBeforeDisplayOff=soundEnabled;
+            displayMode=false; motorRunning=false; soundEnabled=false;
+            portEXIT_CRITICAL(&cmdMux);
+            setMotorCmd(2);
+            eyeOff();
         }else{
-            portENTER_CRITICAL(&cmdMux); displayMode=true; soundEnabled=true; portEXIT_CRITICAL(&cmdMux);
-            setDomeCmd(15);
+            portENTER_CRITICAL(&cmdMux);
+            displayMode=true; soundEnabled=soundBeforeDisplayOff;
+            portEXIT_CRITICAL(&cmdMux);
         }
         server.send(200,"text/plain","ok");
     });
@@ -1267,8 +1260,9 @@ void setupWebRoutes() {
     server.on("/sound/toggle", [](){
         if(!checkToken()) return;
         bool se; portENTER_CRITICAL(&cmdMux); se=soundEnabled; portEXIT_CRITICAL(&cmdMux);
-        portENTER_CRITICAL(&cmdMux); soundEnabled=!se; portEXIT_CRITICAL(&cmdMux);
-        setDomeCmd(se?14:15); server.send(200,"text/plain","ok");
+        if(se) stopSound();
+        portENTER_CRITICAL(&cmdMux); soundEnabled=!se; soundBeforeDisplayOff=!se; portEXIT_CRITICAL(&cmdMux);
+        server.send(200,"text/plain","ok");
     });
     server.on("/sound/play", [](){
         if(!checkToken()) return;
@@ -1308,15 +1302,20 @@ void setupWebRoutes() {
         stopSound();
         server.send(200,"text/plain","ok");
     });
-    server.on("/volume/up", [](){if(!checkToken())return;setDomeCmd(16);server.send(200,"text/plain","ok");});
-    server.on("/volume/down", [](){if(!checkToken())return;setDomeCmd(17);server.send(200,"text/plain","ok");});
+    server.on("/volume/up", [](){if(!checkToken())return;changeVolume(1);server.send(200,"text/plain","ok");});
+    server.on("/volume/down", [](){if(!checkToken())return;changeVolume(-1);server.send(200,"text/plain","ok");});
     server.onNotFound([](){server.send(404,"text/plain","Niet gevonden");});
 }
 
 void setupOTA() {
     ArduinoOTA.setHostname("nsd-dalek");
     ArduinoOTA.setPasswordHash(OTA_PASSWORD_HASH);
-    ArduinoOTA.onStart([](){DBGLN("OTA: Start");});
+    ArduinoOTA.onStart([](){
+        // Never drive while flashing.
+        portENTER_CRITICAL(&cmdMux); motorRunning=false; portEXIT_CRITICAL(&cmdMux);
+        setMotorCmd(2);
+        DBGLN("OTA: Start");
+    });
     ArduinoOTA.onEnd([](){DBGLN("OTA: Einde");});
     ArduinoOTA.onProgress([](unsigned int progress,unsigned int total){
         DBG("OTA: "); DBG(progress/(total/100)); DBGLN("%");
@@ -1453,9 +1452,6 @@ void loop() {
 
     if(dm && domeState==DOME_IDLE && now-lastPulse>=PULSE_INTERVAL_MS){startPulse();lastPulse=now;}
     if(dm && domeState==DOME_IDLE && now-lastBored>=BORED_INTERVAL_MS){
-        int boredVol; bool available;
-        portENTER_CRITICAL(&cmdMux); boredVol=volume; available=dfplayerAvailable; portEXIT_CRITICAL(&cmdMux);
-        if(available) mp3.volume(boredVol);
         if(boredCount<BORED_COUNT_MAX){playSound(SND_MOAN);boredCount++;}
         else{playSound(SND_REALLY_BORED);paletteIdx=0;paletteRound=0;domeState=DOME_BORED_PALETTE;boredCount=0;}
         lastBored=now;lastPulse=now;
