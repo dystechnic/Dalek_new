@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================
-//  config.h - Dalek ESP32 unified firmware - V0.58
+//  config.h - Dalek ESP32 unified firmware - V0.60
 //
 //  Edit pin assignments, thresholds and motor flags here.
 //
@@ -119,8 +119,13 @@
 
 #define DEFAULT_VOLUME               25
 #define SND_EXTERMINATE_VOLUME       30
-#define BORED_COUNT_MAX              3
-#define BORED_INTERVAL_MS            900000UL
+// Boredom stages: time since the last visitor
+#define BORED_SIGH_MS             120000UL  //  2 min
+#define BORED_MUMBLE_MS           300000UL  //  5 min
+#define BORED_SELFTEST_MS         600000UL  // 10 min
+#define BORED_PRACTICE_MS         900000UL  // 15 min
+#define BORED_SLEEP_MS           1200000UL  // 20 min
+#define SNORE_INTERVAL_MS         120000UL  // while asleep
 #define PULSE_INTERVAL_MS            10000UL
 #define BOOT_DELAY_MS                3000UL
 

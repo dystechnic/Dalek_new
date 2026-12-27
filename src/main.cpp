@@ -1,5 +1,5 @@
 // =============================================================
-//  main.cpp  -  Dalek ESP32 unified firmware - V0.58
+//  main.cpp  -  Dalek ESP32 unified firmware - V0.60
 //
 //  Consolidates four separate Arduinos into one ESP32:
 //    - dalek_WiFi.ino   (ESP-01)    -> WiFiServer + web UI
@@ -37,7 +37,7 @@
 #include "esp_system.h"
 #include "config.h"
 
-static constexpr const char* FIRMWARE_VERSION = "V0.58";
+static constexpr const char* FIRMWARE_VERSION = "V0.60";
 
 // V0.52 WiFi/OTA state
 static bool otaStarted = false;
@@ -69,9 +69,8 @@ volatile int  domeCmd = 10;
 volatile long rightCM = 999, centerCM = 999, leftCM = 999;
 
 // Mode flags (written Core 1, read both cores)
-volatile bool displayMode  = true;
+volatile bool displayMode  = true;  // true = display stand: driving locked
 volatile bool soundEnabled = true;
-static bool soundBeforeDisplayOff = true;  // restored with the display
 volatile int  volume       = DEFAULT_VOLUME;
 
 // =============================================================
@@ -405,6 +404,7 @@ void sensorAction() {
     bool running;
     portENTER_CRITICAL(&cmdMux);
     r = rightCM; c = centerCM; l = leftCM; running = motorRunning;
+    const bool stand = displayMode;
     portEXIT_CRITICAL(&cmdMux);
 
     static bool midTriggered = false;
@@ -415,7 +415,8 @@ void sensorAction() {
     updateBlocked(cBlocked, c);
     updateBlocked(lBlocked, l);
 
-    if (!running) {
+    // Motors off while not in the display stand: stay quiet.
+    if (!running && !stand) {
         resetEscape();
         return;
     }
@@ -427,7 +428,8 @@ void sensorAction() {
         return;
     }
 
-    driveDecision(r, l, rBlocked, cBlocked, lBlocked);
+    if (running && !stand) driveDecision(r, l, rBlocked, cBlocked, lBlocked);
+    else resetEscape();
 
     // Re-arm the warnings only after the obstacle is really gone.
     const long nearest = min(r, min(c, l));
@@ -515,7 +517,7 @@ void motorTask(void* pvParameters) {
 
         bool mr;
         portENTER_CRITICAL(&cmdMux);
-        mr = motorRunning;
+        mr = motorRunning && !displayMode;   // hard lock
         portEXIT_CRITICAL(&cmdMux);
         if (mr) {
             applyMotorCmd(wasRunning == false);
@@ -542,6 +544,25 @@ void motorTask(void* pvParameters) {
 //  the web server stays responsive throughout.
 // =============================================================
 
+// -------------------------------------------------------------
+//  ANIMATIONS AND SOUNDS  (tracks are in folder 10 on the SD card)
+//
+//  When                  Eye (state)                        Tracks
+//  Boot                  red/white/yellow flash (BOOT)      moan set
+//  Every 10 s idle       blue pulse (PULSE_DOWN/UP)         -
+//  Visitor <= 50 cm      white fade (FADE_UP/HOLD/DOWN)     4,14,15,16
+//  Visitor <= 30 cm      red fade                           1,11,12,13
+//  Idle stage 1, sigh    looks around, blue (LOOK)          3,17,18
+//  Idle stage 2, mumble  amber flicker (MUMBLE)             10,19,20
+//  Idle stage 3, test    colour cycle (BORED_PALETTE)       21,22,23
+//  Idle stage 4, drill   red flash bursts (PRACTICE)        24,25,26
+//  Idle stage 5, sleep   slow dim (FALL_ASLEEP), then       27
+//                        faint breathing (SLEEP), snores    28,29
+//  Visitor while asleep  white strobe (WAKE)                30,31,32
+//
+//  Stage times are set in config.h. Idle animations can be
+//  interrupted by a visitor; the others finish first.
+// -------------------------------------------------------------
 enum DomeState {
     DOME_IDLE,
     DOME_FADE_UP,
@@ -550,7 +571,13 @@ enum DomeState {
     DOME_PULSE_DOWN,
     DOME_PULSE_UP,
     DOME_BOOT,
-    DOME_BORED_PALETTE
+    DOME_BORED_PALETTE,
+    DOME_LOOK,
+    DOME_MUMBLE,
+    DOME_PRACTICE,
+    DOME_FALL_ASLEEP,
+    DOME_SLEEP,
+    DOME_WAKE
 };
 
 static DomeState  domeState    = DOME_BOOT;
@@ -559,14 +586,15 @@ static unsigned long domeStateStart = 0;
 static int        paletteIdx   = 0;
 static int        paletteRound = 0;
 
+static bool isInterruptible(DomeState st) {
+    return st == DOME_PULSE_DOWN || st == DOME_PULSE_UP || st == DOME_BORED_PALETTE ||
+           st == DOME_LOOK || st == DOME_MUMBLE || st == DOME_PRACTICE ||
+           st == DOME_FALL_ASLEEP || st == DOME_SLEEP;
+}
+
 static void showEye(uint8_t brightness) {
     FastLED.setBrightness(brightness);
     FastLED.show();
-}
-
-static void eyeOff() {
-    domeState = DOME_IDLE;
-    showEye(0);
 }
 
 // Call once per loop() iteration; advances whatever animation is active.
@@ -650,6 +678,55 @@ bool updateDomeFSM() {
             return true;
         }
 
+        // ---- looking around: random brightness steps ----
+        case DOME_LOOK: {
+            static unsigned long lastStep = 0;
+            if (now - domeStateStart >= 5000UL) { showEye(0); domeState = DOME_IDLE; return false; }
+            if (now - lastStep >= 450UL) { showEye(random(20, 200)); lastStep = now; }
+            return true;
+        }
+
+        // ---- mumbling: fast flicker, like talking ----
+        case DOME_MUMBLE: {
+            static unsigned long lastStep = 0;
+            if (now - domeStateStart >= 5000UL) { showEye(0); domeState = DOME_IDLE; return false; }
+            if (now - lastStep >= 120UL) { showEye(random(30, 180)); lastStep = now; }
+            return true;
+        }
+
+        // ---- weapon practice: three bursts of flashes ----
+        case DOME_PRACTICE: {
+            unsigned long t = now - domeStateStart;
+            if (t >= 4500UL) { showEye(0); domeState = DOME_IDLE; return false; }
+            bool burst = (t % 1500UL) < 900UL;
+            showEye((burst && (t % 300UL) < 150UL) ? 255 : 0);
+            return true;
+        }
+
+        // ---- eyelid drops ----
+        case DOME_FALL_ASLEEP: {
+            unsigned long t = now - domeStateStart;
+            if (t >= 6000UL) { domeState = DOME_SLEEP; domeStateStart = now; return true; }
+            showEye(180 - 180UL * t / 6000UL);
+            return true;
+        }
+
+        // ---- asleep: faint breathing until something wakes him ----
+        case DOME_SLEEP: {
+            unsigned long t = (now - domeStateStart) % 5000UL;
+            unsigned long half = (t < 2500UL) ? t : 5000UL - t;
+            showEye(25UL * half / 2500UL);
+            return true;
+        }
+
+        // ---- startled awake: strobe, then hold and fade out ----
+        case DOME_WAKE: {
+            unsigned long t = now - domeStateStart;
+            if (t >= 1200UL) { showEye(255); domeState = DOME_HOLD; domeStateStart = now; return true; }
+            showEye((t % 150UL) < 75UL ? 255 : 0);
+            return true;
+        }
+
         // ---- bored palette cycle ----
         case DOME_BORED_PALETTE: {
             static unsigned long lastSwap = 0;
@@ -664,7 +741,7 @@ bool updateDomeFSM() {
                 }
                 lastSwap = now;
             }
-            if (paletteRound >= 7) {
+            if (paletteRound >= 1) {
                 paletteRound = 0;
                 paletteIdx   = 0;
                 domeState = DOME_IDLE;
@@ -683,6 +760,12 @@ void startFadeEvent(CRGB color) {
     domeState = DOME_FADE_UP;
 }
 
+static void startAnimation(DomeState st, CRGB color) {
+    leds[0] = color;
+    domeStateStart = millis();
+    domeState = st;
+}
+
 void startPulse() {
     leds[0] = CRGB::Blue;
     domeStateStart = millis();
@@ -698,6 +781,28 @@ void changeVolume(int delta) {
     if (available) mp3.volume(volume);
 }
 
+// -- Sound variants: one is picked at random, never twice in a row
+struct SoundSet { uint8_t count; uint8_t tracks[4]; uint8_t last; };
+
+static SoundSet sndExterminate = { 4, { SND_EXTERMINATE, 11, 12, 13 }, 255 };
+static SoundSet sndStayAway    = { 4, { SND_STAY_AWAY, 14, 15, 16 }, 255 };
+static SoundSet sndSigh        = { 3, { SND_MOAN, 17, 18 }, 255 };
+static SoundSet sndMumble      = { 3, { SND_REALLY_BORED, 19, 20 }, 255 };
+static SoundSet sndSelfTest    = { 3, { 21, 22, 23 }, 255 };
+static SoundSet sndPractice    = { 3, { 24, 25, 26 }, 255 };
+static SoundSet sndFallAsleep  = { 1, { 27 }, 255 };
+static SoundSet sndSnore       = { 2, { 28, 29 }, 255 };
+static SoundSet sndWake        = { 3, { 30, 31, 32 }, 255 };
+
+void playSound(int track);
+
+static void playRandom(SoundSet &set) {
+    uint8_t i = random(set.count);
+    if (set.count > 1 && i == set.last) i = (i + 1) % set.count;
+    set.last = i;
+    playSound(set.tracks[i]);
+}
+
 // Every sound sets its own volume, so a loud one never "sticks".
 void playSound(int track) {
     bool se, available;
@@ -709,7 +814,10 @@ void playSound(int track) {
     if (!se || !available) return;
     if (track < 1 || track > 255) return;
 
-    mp3.volume(track == SND_EXTERMINATE ? SND_EXTERMINATE_VOLUME : volume);
+    bool loud = false, snore = false;
+    for (uint8_t i = 0; i < sndExterminate.count; i++) loud |= (track == sndExterminate.tracks[i]);
+    for (uint8_t i = 0; i < sndSnore.count; i++) snore |= (track == sndSnore.tracks[i]);
+    mp3.volume(loud ? SND_EXTERMINATE_VOLUME : (snore ? volume / 2 : volume));
     mp3.playFolder(SND_FOLDER, track);
 
     portENTER_CRITICAL(&cmdMux);
@@ -780,11 +888,63 @@ void processDFPlayerEvents() {
 //  DOME COMMAND PROCESSOR  (Core 1, called from loop)
 // =============================================================
 
-void processDomeCmd(int& prevCmd, int& boredCount,
-                    unsigned long& lastBored, unsigned long& lastPulse)
+// -- Boredom: stages while nobody comes near ------------------
+static unsigned long lastActivity = 0;
+static unsigned long lastSnore = 0;
+static uint8_t boredStage = 0;
+static bool asleep = false;
+
+static void resetBoredom() {
+    lastActivity = millis();
+    boredStage = 0;
+    asleep = false;
+}
+
+static void updateBoredom() {
+    static const unsigned long STAGE_MS[] = {
+        BORED_SIGH_MS, BORED_MUMBLE_MS, BORED_SELFTEST_MS,
+        BORED_PRACTICE_MS, BORED_SLEEP_MS
+    };
+    const unsigned long now = millis();
+
+    if (asleep) {
+        if (now - lastSnore >= SNORE_INTERVAL_MS) { playRandom(sndSnore); lastSnore = now; }
+        return;
+    }
+    if (domeState != DOME_IDLE || boredStage >= 5) return;
+    if (now - lastActivity < STAGE_MS[boredStage]) return;
+
+    switch (boredStage++) {
+        case 0: playRandom(sndSigh);     startAnimation(DOME_LOOK, CRGB::Blue);       break;
+        case 1: playRandom(sndMumble);   startAnimation(DOME_MUMBLE, CRGB::Orange);   break;
+        case 2: playRandom(sndSelfTest); paletteIdx = 0; paletteRound = 0;
+                domeState = DOME_BORED_PALETTE;                                       break;
+        case 3: playRandom(sndPractice); startAnimation(DOME_PRACTICE, CRGB::Red);    break;
+        default:
+            playRandom(sndFallAsleep);
+            startAnimation(DOME_FALL_ASLEEP, CRGB::Blue);
+            asleep = true;
+            lastSnore = now;
+            break;
+    }
+}
+
+// A visitor: wake up if asleep, otherwise the normal warning.
+static void visitorEvent(CRGB color, SoundSet &set) {
+    if (asleep) {
+        startAnimation(DOME_WAKE, CRGB::White);
+        playRandom(sndWake);
+    } else {
+        startFadeEvent(color);
+        playRandom(set);
+    }
+    resetBoredom();
+}
+
+void processDomeCmd(int& prevCmd)
 {
-    // Don't interrupt a running animation
-    bool busy = updateDomeFSM();
+    // Only idle animations may be interrupted by a new event
+    bool busy = updateDomeFSM() && !isInterruptible(domeState);
 
     int cmd;
     portENTER_CRITICAL(&cmdMux);
@@ -793,34 +953,23 @@ void processDomeCmd(int& prevCmd, int& boredCount,
 
     if (busy || cmd == prevCmd) return;
 
-    // Display off: discard events instead of queueing them.
-    if (!displayMode) {
-        setDomeCmd(10);
-        prevCmd = 10;
-        return;
-    }
-
     switch (cmd) {
         case 10:
             DBGLN("Normal - Blue stalk");
-            startFadeEvent(CRGB::Blue);
+            if (domeState == DOME_IDLE) startFadeEvent(CRGB::Blue);
             prevCmd = cmd;
             break;
 
         case 11:  // stay away
             DBGLN("Stay Away!!");
-            startFadeEvent(CRGB::White);
-            playSound(SND_STAY_AWAY);
-            lastBored = millis();
+            visitorEvent(CRGB::White, sndStayAway);
             setDomeCmd(10);
             prevCmd = 10;
             break;
 
         case 12:  // exterminate
             DBGLN("Exterminate!!");
-            startFadeEvent(CRGB::Red);
-            playSound(SND_EXTERMINATE);
-            lastBored = millis();
+            visitorEvent(CRGB::Red, sndExterminate);
             setDomeCmd(10);
             prevCmd = 10;
             break;
@@ -846,6 +995,13 @@ bool checkToken() {
     }
     server.send(403, "text/plain", "Forbidden");
     return false;
+}
+
+// Rejects driving commands while in the display stand.
+bool drivingLocked() {
+    if (!displayMode) return false;
+    server.send(409, "text/plain", "Displaystand: rijden geblokkeerd");
+    return true;
 }
 
 // Main web interface stored in flash, not on the loopTask stack.
@@ -974,7 +1130,7 @@ button:disabled{opacity:.45;cursor:not-allowed;transform:none}
 
   <div class="grid">
     <div class="card">
-      <h2>DISPLAY</h2>
+      <h2>DISPLAYSTAND</h2>
       <div id="displayState" class="state off">UIT</div>
       <button id="displayBtn" onclick="cmd('/display/toggle')">DISPLAY</button>
     </div>
@@ -1147,6 +1303,9 @@ async function poll(){
     setState('soundState',d.sound,'AAN','UIT');
     setButton('displayBtn',d.display);
     setButton('motorBtn',d.motors);
+  const motorBtn=document.getElementById('motorBtn');
+  motorBtn.disabled=d.display;
+  if(d.display) motorBtn.textContent='GEBLOKKEERD';
     setButton('soundBtn',d.sound);
 
     sensor('r','rs',Number(d.right));
@@ -1224,31 +1383,23 @@ void setupWebRoutes() {
 
     server.on("/display/toggle", [](){
         if(!checkToken()) return;
-        bool dm; portENTER_CRITICAL(&cmdMux); dm=displayMode; portEXIT_CRITICAL(&cmdMux);
-        if(dm){
-            stopSound();
-            portENTER_CRITICAL(&cmdMux);
-            soundBeforeDisplayOff=soundEnabled;
-            displayMode=false; motorRunning=false; soundEnabled=false;
-            portEXIT_CRITICAL(&cmdMux);
-            setMotorCmd(2);
-            eyeOff();
-        }else{
-            portENTER_CRITICAL(&cmdMux);
-            displayMode=true; soundEnabled=soundBeforeDisplayOff;
-            portEXIT_CRITICAL(&cmdMux);
-        }
+        // Entering or leaving the stand never starts the motors.
+        portENTER_CRITICAL(&cmdMux);
+        displayMode=!displayMode; motorRunning=false;
+        portEXIT_CRITICAL(&cmdMux);
+        setMotorCmd(2);
         server.send(200,"text/plain","ok");
     });
     server.on("/movement/toggle", [](){
         if(!checkToken()) return;
-        bool mr; portENTER_CRITICAL(&cmdMux); mr=motorRunning; portEXIT_CRITICAL(&cmdMux);
-        portENTER_CRITICAL(&cmdMux); motorRunning=!mr; portEXIT_CRITICAL(&cmdMux);
+        if(drivingLocked()) return;
+        bool mr; portENTER_CRITICAL(&cmdMux); mr=motorRunning; motorRunning=!mr; portEXIT_CRITICAL(&cmdMux);
         if(mr) setMotorCmd(2);
         server.send(200,"text/plain","ok");
     });
     server.on("/movement/on", [](){
         if(!checkToken()) return;
+        if(drivingLocked()) return;
         portENTER_CRITICAL(&cmdMux); motorRunning=true; portEXIT_CRITICAL(&cmdMux);
         server.send(200,"text/plain","ok");
     });
@@ -1261,7 +1412,7 @@ void setupWebRoutes() {
         if(!checkToken()) return;
         bool se; portENTER_CRITICAL(&cmdMux); se=soundEnabled; portEXIT_CRITICAL(&cmdMux);
         if(se) stopSound();
-        portENTER_CRITICAL(&cmdMux); soundEnabled=!se; soundBeforeDisplayOff=!se; portEXIT_CRITICAL(&cmdMux);
+        portENTER_CRITICAL(&cmdMux); soundEnabled=!se; portEXIT_CRITICAL(&cmdMux);
         server.send(200,"text/plain","ok");
     });
     server.on("/sound/play", [](){
@@ -1365,7 +1516,7 @@ void setup() {
     DBGLN("Boot animation started");
     while(updateDomeFSM()) { yield(); }
     DBGLN("Boot complete");
-    playSound(SND_MOAN);
+    playRandom(sndSigh);
 
     DBGLN("----------------------------------------");
     DBG("WiFi SSID     : "); DBGLN(WIFI_SSID);
@@ -1409,8 +1560,6 @@ void loop() {
     esp_task_wdt_reset();
 
     static int prevDomeCmd=-1;
-    static int boredCount=0;
-    static unsigned long lastBored=millis();
     static unsigned long lastPulse=millis();
     static unsigned long lastHB=millis();
 
@@ -1446,16 +1595,18 @@ void loop() {
         DBGLN(wifiStatus==WL_CONNECTED?" wifi=OK":" wifi=DOWN");
     }
 
-    processDomeCmd(prevDomeCmd,boredCount,lastBored,lastPulse);
+    processDomeCmd(prevDomeCmd);
     unsigned long now=millis();
-    bool dm; portENTER_CRITICAL(&cmdMux); dm=displayMode; portEXIT_CRITICAL(&cmdMux);
 
-    if(dm && domeState==DOME_IDLE && now-lastPulse>=PULSE_INTERVAL_MS){startPulse();lastPulse=now;}
-    if(dm && domeState==DOME_IDLE && now-lastBored>=BORED_INTERVAL_MS){
-        if(boredCount<BORED_COUNT_MAX){playSound(SND_MOAN);boredCount++;}
-        else{playSound(SND_REALLY_BORED);paletteIdx=0;paletteRound=0;domeState=DOME_BORED_PALETTE;boredCount=0;}
-        lastBored=now;lastPulse=now;
+    // While driving he is not bored.
+    bool driving; portENTER_CRITICAL(&cmdMux); driving=motorRunning && !displayMode; portEXIT_CRITICAL(&cmdMux);
+    if(driving){
+        if(asleep) domeState=DOME_IDLE;
+        resetBoredom();
     }
+
+    if(domeState==DOME_IDLE && now-lastPulse>=PULSE_INTERVAL_MS){startPulse();lastPulse=now;}
+    updateBoredom();
     delay(1);
 }
 
