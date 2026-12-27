@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================
-//  config.h - Dalek ESP32 unified firmware - V0.53
+//  config.h - Dalek ESP32 unified firmware - V0.54
 //
 //  Edit pin assignments, thresholds and motor flags here.
 //
@@ -31,8 +31,16 @@
   #define API_TOKEN "change_me_dalek_token"
 #endif
 
+#ifndef WEB_USER
+  #define WEB_USER "dalek"
+#endif
+
+#ifndef WEB_PASSWORD
+  #error "WEB_PASSWORD ontbreekt: voeg het toe aan secrets.ini"
+#endif
+
 #ifndef OTA_PASSWORD_HASH
-  #define OTA_PASSWORD_HASH "d41d8cd98f00b204e9800998ecf8427e"
+  #error "OTA_PASSWORD_HASH ontbreekt: voeg het toe aan secrets.ini"
 #endif
 
 // =============================================================
@@ -67,8 +75,8 @@
 #define PIN_RIGHT_DIR       14
 
 // -- Motor direction inversion --------------------------------
-#define INVERT_LEFT_MOTOR   false
-#define INVERT_RIGHT_MOTOR  false
+#define INVERT_LEFT_MOTOR   true
+#define INVERT_RIGHT_MOTOR  true
 
 // -- DFPlayer Mini (hardware UART2) ----------------------------
 #define PIN_DFPLAYER_RX     17
@@ -93,6 +101,7 @@
 // decision cycles, choose the more open side instead.
 #define MOTOR_REVERSE_ESCAPE_LIMIT   3
 
+#define SONIC_MAX_MISSES              4   // missed readings before fault
 #define SONIC_PULSE_TIMEOUT_US       20000UL
 
 // =============================================================

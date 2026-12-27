@@ -1,5 +1,5 @@
 // =============================================================
-//  main.cpp  -  Dalek ESP32 unified firmware - V0.52
+//  main.cpp  -  Dalek ESP32 unified firmware - V0.54
 //
 //  Consolidates four separate Arduinos into one ESP32:
 //    - dalek_WiFi.ino   (ESP-01)    -> WiFiServer + web UI
@@ -37,7 +37,7 @@
 #include "esp_system.h"
 #include "config.h"
 
-static constexpr const char* FIRMWARE_VERSION = "V0.53";
+static constexpr const char* FIRMWARE_VERSION = "V0.54";
 
 // V0.52 WiFi/OTA state
 static bool otaStarted = false;
@@ -139,6 +139,7 @@ struct SensorFilter {
     uint8_t count = 0;
     uint8_t index = 0;
     long lastValid = SONIC_MAX_CM;
+    uint8_t misses = 0;
 };
 
 static SensorFilter filterRight, filterCenter, filterLeft;
@@ -196,8 +197,15 @@ static long median3(long a, long b, long c) {
 }
 
 static long filterSensor(SensorFilter& f, uint32_t pulseUs) {
-    // No valid pulse: retain the last valid distance.
-    if (pulseUs == 0) return f.lastValid;
+    // No valid pulse: bridge a few misses, then report a fault (0).
+    if (pulseUs == 0) {
+        if (f.misses < SONIC_MAX_MISSES) f.misses++;
+        if (f.misses < SONIC_MAX_MISSES) return f.lastValid;
+        f.count = 0;   // drop stale samples
+        f.index = 0;
+        return 0;
+    }
+    f.misses = 0;
 
     long cm = lroundf((float)pulseUs * SONIC_CM_PER_US);
     if (cm < 1) cm = 1;
@@ -350,11 +358,15 @@ void sensorAction() {
 
     if (!running) return;
 
+    // 0 = sensor fault: never drive blind.
+    if (r == 0 || c == 0 || l == 0) {
+        setMotorCmd(2);
+        reverseStreak = 0;
+        return;
+    }
+
     if (!rBlocked && !cBlocked && !lBlocked) {
         setMotorCmd(1);
-        setDomeCmd(10);
-        midTriggered = false;
-        minTriggered = false;
         reverseStreak = 0;
     } else if (rBlocked && cBlocked && lBlocked) {
         setMotorCmd(2);
@@ -381,7 +393,12 @@ void sensorAction() {
         }
     }
 
-    if ((r <= SONIC_MID_CM || c <= SONIC_MID_CM || l <= SONIC_MID_CM) && !midTriggered) {
+    // Re-arm the warnings only after the obstacle is really gone.
+    const long nearest = min(r, min(c, l));
+    if (nearest > SONIC_MID_CM + SONIC_HYSTERESIS_CM) midTriggered = false;
+    if (!rBlocked && !cBlocked && !lBlocked) minTriggered = false;
+
+    if (nearest <= SONIC_MID_CM && !midTriggered) {
         setDomeCmd(11);
         midTriggered = true;
     }
@@ -445,12 +462,12 @@ void motorTask(void* pvParameters) {
     rightStepper = stepperEngine.stepperConnectToPin(PIN_RIGHT_STEP);
 
     if (leftStepper) {
-        leftStepper->setDirectionPin(PIN_LEFT_DIR,  INVERT_LEFT_MOTOR);
+        leftStepper->setDirectionPin(PIN_LEFT_DIR,  !INVERT_LEFT_MOTOR);
         leftStepper->setAcceleration(MOTOR_ACCEL);
         leftStepper->setSpeedInHz(MOTOR_MAX_SPEED);
     }
     if (rightStepper) {
-        rightStepper->setDirectionPin(PIN_RIGHT_DIR, INVERT_RIGHT_MOTOR);
+        rightStepper->setDirectionPin(PIN_RIGHT_DIR, !INVERT_RIGHT_MOTOR);
         rightStepper->setAcceleration(MOTOR_ACCEL);
         rightStepper->setSpeedInHz(MOTOR_MAX_SPEED);
     }
@@ -802,7 +819,15 @@ void processDomeCmd(int& prevCmd, int& boredCount,
 //  WEB SERVER  (Core 1)
 // =============================================================
 
+bool checkLogin() {
+    if (server.authenticate(WEB_USER, WEB_PASSWORD)) return true;
+    server.requestAuthentication();
+    return false;
+}
+
+// Login + custom header (the header blocks cross-site requests).
 bool checkToken() {
+    if (!checkLogin()) return false;
     if (server.hasHeader("X-Token") && server.header("X-Token") == String(API_TOKEN)) {
         return true;
     }
@@ -1039,7 +1064,12 @@ function setButton(id, on){
 function sensor(id, stateId, value){
   const el=document.getElementById(id);
   const st=document.getElementById(stateId);
-  if(value>=MAX_CM){
+  if(value===0){
+    el.textContent='---';
+    el.className='dist blocked';
+    st.textContent='STORING';
+    st.className='state blocked';
+  }else if(value>=MAX_CM){
     el.textContent='---';
     el.className='dist clear';
     st.textContent='VRIJ';
@@ -1137,12 +1167,14 @@ setInterval(poll,2000);
 
 
 void handleRoot() {
+    if (!checkLogin()) return;
     String page = FPSTR(WEB_HTML);
     page.replace("%%API_TOKEN%%", API_TOKEN);
     server.send(200,"text/html",page);
 }
 
 void handleStatus() {
+    if (!checkLogin()) return;
     bool dm,mr,se,df,playing;
     int vol,track;
     long r,c,l;
