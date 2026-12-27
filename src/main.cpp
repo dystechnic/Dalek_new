@@ -37,7 +37,7 @@
 #include "esp_system.h"
 #include "config.h"
 
-static constexpr const char* FIRMWARE_VERSION = "V0.56";
+static constexpr const char* FIRMWARE_VERSION = "V0.57";
 
 // V0.52 WiFi/OTA state
 static bool otaStarted = false;
