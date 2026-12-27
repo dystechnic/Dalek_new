@@ -1,5 +1,5 @@
 // =============================================================
-//  main.cpp  -  Dalek ESP32 unified firmware - V0.54
+//  main.cpp  -  Dalek ESP32 unified firmware - V0.57
 //
 //  Consolidates four separate Arduinos into one ESP32:
 //    - dalek_WiFi.ino   (ESP-01)    -> WiFiServer + web UI
@@ -37,7 +37,7 @@
 #include "esp_system.h"
 #include "config.h"
 
-static constexpr const char* FIRMWARE_VERSION = "V0.54";
+static constexpr const char* FIRMWARE_VERSION = "V0.56";
 
 // V0.52 WiFi/OTA state
 static bool otaStarted = false;
@@ -340,6 +340,65 @@ static inline void updateBlocked(bool &blocked, long distanceCM) {
     }
 }
 
+// -- Driving decisions ----------------------------------------
+// An escape is a timed manoeuvre: reverse, then pivot. It is
+// non-blocking and ignores the distances until it is finished.
+enum EscapeState { ESC_NONE, ESC_BACK, ESC_TURN };
+
+static EscapeState escapeState = ESC_NONE;
+static unsigned long escapeStart = 0;
+static int escapeTurnCmd = 4;      // 3 = left, 4 = right
+static int boxedTries = 0;         // escapes while fully boxed in
+
+static void resetEscape() {
+    escapeState = ESC_NONE;
+    boxedTries = 0;
+}
+
+static void startEscape(int turnCmd) {
+    escapeTurnCmd = turnCmd;
+    escapeState = ESC_BACK;
+    escapeStart = millis();
+    setMotorCmd(5);
+}
+
+static void driveDecision(long r, long l, bool rBlocked, bool cBlocked, bool lBlocked) {
+    if (escapeState == ESC_BACK) {
+        if (millis() - escapeStart < ESCAPE_BACK_MS) return;
+        escapeState = ESC_TURN;
+        escapeStart = millis();
+        setMotorCmd(escapeTurnCmd);
+        return;
+    }
+    if (escapeState == ESC_TURN) {
+        if (millis() - escapeStart < ESCAPE_TURN_MS) return;
+        escapeState = ESC_NONE;    // done: judge the new situation
+    }
+
+    const int openSide = (r >= l) ? 4 : 3;
+
+    if (!rBlocked && !cBlocked && !lBlocked) {
+        boxedTries = 0;
+        setMotorCmd(1);
+    } else if (rBlocked && cBlocked && lBlocked) {
+        // No rear sensor, so limit the number of attempts.
+        if (boxedTries >= ESCAPE_MAX_TRIES) {
+            setMotorCmd(2);
+        } else {
+            // Keep turning the same way on a retry.
+            startEscape(boxedTries == 0 ? openSide : escapeTurnCmd);
+            boxedTries++;
+        }
+    } else if (rBlocked && !lBlocked) {
+        setMotorCmd(3);
+    } else if (lBlocked && !rBlocked) {
+        setMotorCmd(4);
+    } else {
+        // Centre only, or both sides: back off and turn away.
+        startEscape(openSide);
+    }
+}
+
 void sensorAction() {
     long r, c, l;
     bool running;
@@ -350,48 +409,24 @@ void sensorAction() {
     static bool midTriggered = false;
     static bool minTriggered = false;
     static bool rBlocked = false, cBlocked = false, lBlocked = false;
-    static int reverseStreak = 0;
 
     updateBlocked(rBlocked, r);
     updateBlocked(cBlocked, c);
     updateBlocked(lBlocked, l);
 
-    if (!running) return;
-
-    // 0 = sensor fault: never drive blind.
-    if (r == 0 || c == 0 || l == 0) {
-        setMotorCmd(2);
-        reverseStreak = 0;
+    if (!running) {
+        resetEscape();
         return;
     }
 
-    if (!rBlocked && !cBlocked && !lBlocked) {
-        setMotorCmd(1);
-        reverseStreak = 0;
-    } else if (rBlocked && cBlocked && lBlocked) {
+    // 0 = sensor fault: never drive blind.
+    if (r == 0 || c == 0 || l == 0) {
+        resetEscape();
         setMotorCmd(2);
-        reverseStreak = 0;
-    } else if (rBlocked && !cBlocked && !lBlocked) {
-        setMotorCmd(3);
-        reverseStreak = 0;
-    } else if (!rBlocked && !cBlocked && lBlocked) {
-        setMotorCmd(4);
-        reverseStreak = 0;
-    } else if (rBlocked && cBlocked && !lBlocked) {
-        setMotorCmd(3);
-        reverseStreak = 0;
-    } else if (!rBlocked && cBlocked && lBlocked) {
-        setMotorCmd(4);
-        reverseStreak = 0;
-    } else {
-        if (reverseStreak >= MOTOR_REVERSE_ESCAPE_LIMIT) {
-            setMotorCmd(r >= l ? 4 : 3);
-            reverseStreak = 0;
-        } else {
-            setMotorCmd(5);
-            reverseStreak++;
-        }
+        return;
     }
+
+    driveDecision(r, l, rBlocked, cBlocked, lBlocked);
 
     // Re-arm the warnings only after the obstacle is really gone.
     const long nearest = min(r, min(c, l));
@@ -430,17 +465,17 @@ void applyMotorCmd(bool force = false) {
             leftStepper->stopMove();
             rightStepper->stopMove();
             break;
-        case 3:
-            leftStepper->setSpeedInHz(MOTOR_MAX_SPEED / MOTOR_TURN_SLOW_DIV);
-            rightStepper->setSpeedInHz(MOTOR_MAX_SPEED);
-            leftStepper->runForward();
+        case 3:  // pivot left
+            leftStepper->setSpeedInHz(MOTOR_TURN_SPEED);
+            rightStepper->setSpeedInHz(MOTOR_TURN_SPEED);
+            leftStepper->runBackward();
             rightStepper->runForward();
             break;
-        case 4:
-            leftStepper->setSpeedInHz(MOTOR_MAX_SPEED);
-            rightStepper->setSpeedInHz(MOTOR_MAX_SPEED / MOTOR_TURN_SLOW_DIV);
+        case 4:  // pivot right
+            leftStepper->setSpeedInHz(MOTOR_TURN_SPEED);
+            rightStepper->setSpeedInHz(MOTOR_TURN_SPEED);
             leftStepper->runForward();
-            rightStepper->runForward();
+            rightStepper->runBackward();
             break;
         case 5:
             leftStepper->setSpeedInHz(MOTOR_MAX_SPEED / 2);

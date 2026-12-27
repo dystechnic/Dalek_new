@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================
-//  config.h - Dalek ESP32 unified firmware - V0.54
+//  config.h - Dalek ESP32 unified firmware - V0.56
 //
 //  Edit pin assignments, thresholds and motor flags here.
 //
@@ -97,9 +97,10 @@
 #define SONIC_MAX_CM        300
 #define SONIC_HYSTERESIS_CM   8
 
-// Continuous reverse: after this many consecutive reverse
-// decision cycles, choose the more open side instead.
-#define MOTOR_REVERSE_ESCAPE_LIMIT   3
+// Escape manoeuvre (centre blocked or boxed in)
+#define ESCAPE_BACK_MS             1500UL  // reverse time
+#define ESCAPE_TURN_MS             2000UL  // pivot time
+#define ESCAPE_MAX_TRIES              3    // then stop and wait
 
 #define SONIC_MAX_MISSES              4   // missed readings before fault
 #define SONIC_PULSE_TIMEOUT_US       20000UL
@@ -110,7 +111,7 @@
 
 #define MOTOR_MAX_SPEED              2000
 #define MOTOR_ACCEL                  2000
-#define MOTOR_TURN_SLOW_DIV          5
+#define MOTOR_TURN_SPEED   (MOTOR_MAX_SPEED / 2)  // pivot speed
 
 // =============================================================
 //  SOUND / LED SETTINGS
