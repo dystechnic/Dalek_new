@@ -21,13 +21,33 @@ Antenna	External FPC 2.4GHz via U.FL connector
 
 See include/config.h for all pin assignments.
 
+Wiring
+
+Dalek wiring diagram
+
+Signal	ESP32 pin
+Sensor trigger (RX of right sensor)	GPIO 32
+Sensor PW right / centre / left	GPIO 34 / 35 / 33
+Left motor STEP / DIR	GPIO 25 / 26
+Right motor STEP / DIR	GPIO 27 / 14
+DFPlayer TX to ESP32	GPIO 17
+DFPlayer RX from ESP32 (via 1k)	GPIO 16
+Eyestalk LED data	GPIO 4
+
+Before powering up:
+
+The sensors run on 5V. Each PW output needs a voltage divider (10k/20k) or it can damage the ESP32.
+Tie BW of each sensor to 5V so the daisy chain passes a pulse on TX.
+All grounds are connected together.
+Set the step-down converter to 5.0V before connecting anything. Never power the 5V pin and USB at the same time.
+Set the current limit on both motor drivers, and never disconnect a motor while powered.
 Project structure
 Dalek_new/
   include/
     config.h             Pin assignments, thresholds, settings
   src/
     main.cpp             Firmware, including the web interface
-  Schematics/            Wiring diagrams
+  images/                Wiring diagram
   platformio.ini         Build config and libraries
   secrets-example.ini    Template for secrets.ini
   secrets.ini            Your passwords, NOT committed to git
