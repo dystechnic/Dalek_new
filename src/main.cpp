@@ -1,5 +1,5 @@
 // =============================================================
-//  main.cpp  -  Dalek ESP32 unified firmware - V0.63
+//  main.cpp  -  Dalek ESP32 unified firmware - V0.66
 //
 //  Consolidates four separate Arduinos into one ESP32:
 //    - dalek_WiFi.ino   (ESP-01)    -> WiFiServer + web UI
@@ -38,7 +38,7 @@
 #include "esp_system.h"
 #include "config.h"
 
-static constexpr const char* FIRMWARE_VERSION = "V0.63";
+static constexpr const char* FIRMWARE_VERSION = "V0.66";
 
 // V0.52 WiFi/OTA state
 static bool otaStarted = false;
@@ -571,6 +571,28 @@ static const char* talkName = "Rust";   // shown on the web page
 static bool talking = false;
 static unsigned long talkStart = 0;
 
+// 0 = hold the colour, then jump to the new one (very few messages).
+// 1 = smooth fade (needs a clean data signal to the LED).
+#ifndef EYE_SMOOTH
+  #define EYE_SMOOTH 0
+#endif
+
+// Send a colour to the eye. neopixelWrite() puts all 24 bits in the
+// RMT hardware at once, so WiFi and sensor interrupts cannot distort
+// them. It only sends on a change, plus a refresh every second.
+// The LED is wired as RGB, neopixelWrite() sends GRB: swap r and g.
+static void showEye(uint8_t r, uint8_t g, uint8_t b) {
+    static uint32_t last = 0xFFFFFFFF;
+    static unsigned long lastSent = 0;
+    const uint32_t value = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+    if (value == last && millis() - lastSent < 1000UL) return;
+    last = value;
+    lastSent = millis();
+    neopixelWrite(PIN_LED_DATA, g, r, b);
+    delayMicroseconds(350);                  // latch, then repeat once
+    neopixelWrite(PIN_LED_DATA, g, r, b);
+}
+
 static void setMood(const CRGB &color) { moodColor = color; }
 
 // Show the colour of a message until the sound has finished.
@@ -604,14 +626,13 @@ bool updateDomeFSM() {
         if (phase != shown) {
             shown = phase;
             leds[0] = bootColors[phase % 3];
-            FastLED.setBrightness(255);
-            FastLED.show();
         }
+        showEye(leds[0].r, leds[0].g, leds[0].b);
         return true;
     }
 
-    // Keep talking colour at least 2 s, at most 12 s.
-    if (talking && ((now - talkStart >= 2000UL && !mp3Playing) || now - talkStart >= 12000UL)) {
+    // Talking ends with the sound (at least 1 s, at most 10 s).
+    if (talking && ((now - talkStart >= 1000UL && !mp3Playing) || now - talkStart >= 10000UL)) {
         talking = false;
         fading = true;             // slowly back to the resting colour
         fadeStart = now;
@@ -622,6 +643,7 @@ bool updateDomeFSM() {
     static uint8_t r = 0, g = 0, b = 0;
     if (now - lastStep >= 20UL) {
         lastStep = now;
+#if EYE_SMOOTH
         if (fading && now - fadeStart < EYE_RETURN_MS) {
             const long t = now - fadeStart;
             r = fadeFrom.r + (long)(moodColor.r - fadeFrom.r) * t / (long)EYE_RETURN_MS;
@@ -629,14 +651,21 @@ bool updateDomeFSM() {
             b = fadeFrom.b + (long)(moodColor.b - fadeFrom.b) * t / (long)EYE_RETURN_MS;
         } else {
             fading = false;
-            const CRGB &target = talking ? talkColor : moodColor;
-            r = approach(r, target.r);
-            g = approach(g, target.g);
-            b = approach(b, target.b);
+            if (talking) {
+                r = talkColor.r; g = talkColor.g; b = talkColor.b;
+            } else {
+                r = approach(r, moodColor.r);
+                g = approach(g, moodColor.g);
+                b = approach(b, moodColor.b);
+            }
         }
+#else
+        if (fading && now - fadeStart >= EYE_RETURN_MS) fading = false;
+        const CRGB &target = talking ? talkColor : (fading ? fadeFrom : moodColor);
+        r = target.r; g = target.g; b = target.b;
+#endif
         leds[0] = CRGB(r, g, b);
-        FastLED.setBrightness(255);
-        FastLED.show();
+        showEye(r, g, b);
     }
     return false;
 }
@@ -849,6 +878,13 @@ void processDomeCmd(int& prevCmd)
     portEXIT_CRITICAL(&cmdMux);
 
     if (busy || cmd == prevCmd) return;
+
+    // Let him finish his sentence: ignore new warnings meanwhile.
+    if (talking && (cmd == 11 || cmd == 12)) {
+        setDomeCmd(10);
+        prevCmd = 10;
+        return;
+    }
 
     switch (cmd) {
         case 10:
@@ -1393,9 +1429,7 @@ void setup() {
     DBG("Dalek firmware : "); DBGLN(FIRMWARE_VERSION);
     DBG("Reset-reden   : "); DBGLN(esp_reset_reason());
 
-    FastLED.addLeds<LED_CHIPSET, PIN_LED_DATA, LED_COLOR_ORDER>(leds, NUM_LEDS)
-           .setCorrection(Typical8mmPixel);
-    FastLED.clear(true);
+    neopixelWrite(PIN_LED_DATA, 0, 0, 0);   // eye off
 
     prefs.begin("dalek");
     volume = constrain(prefs.getInt("volume", DEFAULT_VOLUME), 0, 30);
