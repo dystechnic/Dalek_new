@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================
-//  config.h - Dalek ESP32 unified firmware - V0.60
+//  config.h - Dalek ESP32 unified firmware - V0.61
 //
 //  Edit pin assignments, thresholds and motor flags here.
 //
@@ -75,8 +75,8 @@
 #define PIN_RIGHT_DIR       14
 
 // -- Motor direction inversion --------------------------------
-#define INVERT_LEFT_MOTOR   true
-#define INVERT_RIGHT_MOTOR  true
+#define INVERT_LEFT_MOTOR   false
+#define INVERT_RIGHT_MOTOR  false
 
 // -- DFPlayer Mini (hardware UART2) ----------------------------
 #define PIN_DFPLAYER_RX     17
@@ -126,17 +126,14 @@
 #define BORED_PRACTICE_MS         900000UL  // 15 min
 #define BORED_SLEEP_MS           1200000UL  // 20 min
 #define SNORE_INTERVAL_MS         120000UL  // while asleep
-#define PULSE_INTERVAL_MS            10000UL
-#define BOOT_DELAY_MS                3000UL
+#define BOOT_DELAY_MS                6000UL  // boot flashing, total
+#define BOOT_FLASH_MS                1000UL  // time per colour
+#define EYE_CALM_LEVEL                 160   // calm blue, 0-255
 
 // =============================================================
 //  DFPLAYER FILES
 // =============================================================
 
-// Eyestalk animation times
-#define FADE_TIME_MS            1000UL  // one fade up or down
-#define PULSE_TIME_MS           1000UL  // one half of the idle pulse
-#define PULSE_MIN_BRIGHTNESS      20
 
 #define SND_FOLDER                   10
 #define SND_EXTERMINATE              1

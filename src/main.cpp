@@ -1,5 +1,5 @@
 // =============================================================
-//  main.cpp  -  Dalek ESP32 unified firmware - V0.60
+//  main.cpp  -  Dalek ESP32 unified firmware - V0.61
 //
 //  Consolidates four separate Arduinos into one ESP32:
 //    - dalek_WiFi.ino   (ESP-01)    -> WiFiServer + web UI
@@ -37,7 +37,7 @@
 #include "esp_system.h"
 #include "config.h"
 
-static constexpr const char* FIRMWARE_VERSION = "V0.60";
+static constexpr const char* FIRMWARE_VERSION = "V0.61";
 
 // V0.52 WiFi/OTA state
 static bool otaStarted = false;
@@ -98,13 +98,6 @@ CRGB leds[NUM_LEDS];
 // Web server on port 80
 WebServer server(80);
 
-// Colour palette for "really bored" animation
-static const CRGB palette[] = {
-    CRGB::Khaki, CRGB::Aqua, CRGB::DarkMagenta, CRGB::DarkSeaGreen,
-    CRGB::Amethyst, CRGB::RosyBrown, CRGB::OrangeRed, CRGB::Yellow,
-    CRGB::LightCoral, CRGB::OldLace
-};
-static const int PALETTE_SIZE = sizeof(palette) / sizeof(palette[0]);
 
 // =============================================================
 //  SAFE COMMAND SETTERS  (callable from any core)
@@ -537,239 +530,96 @@ void motorTask(void* pvParameters) {
 }
 
 // =============================================================
-//  NON-BLOCKING DOME STATE MACHINE  (Core 1)
+//  EYESTALK  (Core 1, non-blocking)
 //
-//  Each "event" (stay away, exterminate, bored, boot, pulse) is
-//  modelled as a small state machine so loop() never blocks and
-//  the web server stays responsive throughout.
+//  The eye shows one steady colour: the Dalek's mood. While he
+//  says something it shows the colour of the message. Colour
+//  changes are smooth. Only the boot sequence flashes.
+//
+//  Situation                      Eye colour      Tracks
+//  Boot                           red/white/yellow 3,17,18
+//  Calm (default)                 blue            -
+//  "Stay away" (<= 50 cm)         white           4,14,15,16
+//  "Exterminate" (<= 30 cm)       red             1,11,12,13
+//  Bored: sigh and mumble         purple          3,10,17-20
+//  Bored: self test               green           21,22,23
+//  Bored: weapon drill            orange          24,25,26
+//  Asleep (snoring)               very dim blue   27,28,29
+//  Woken up                       white           30,31,32
 // =============================================================
+enum DomeState { DOME_IDLE, DOME_BOOT };
 
-// -------------------------------------------------------------
-//  ANIMATIONS AND SOUNDS  (tracks are in folder 10 on the SD card)
-//
-//  When                  Eye (state)                        Tracks
-//  Boot                  red/white/yellow flash (BOOT)      moan set
-//  Every 10 s idle       blue pulse (PULSE_DOWN/UP)         -
-//  Visitor <= 50 cm      white fade (FADE_UP/HOLD/DOWN)     4,14,15,16
-//  Visitor <= 30 cm      red fade                           1,11,12,13
-//  Idle stage 1, sigh    looks around, blue (LOOK)          3,17,18
-//  Idle stage 2, mumble  amber flicker (MUMBLE)             10,19,20
-//  Idle stage 3, test    colour cycle (BORED_PALETTE)       21,22,23
-//  Idle stage 4, drill   red flash bursts (PRACTICE)        24,25,26
-//  Idle stage 5, sleep   slow dim (FALL_ASLEEP), then       27
-//                        faint breathing (SLEEP), snores    28,29
-//  Visitor while asleep  white strobe (WAKE)                30,31,32
-//
-//  Stage times are set in config.h. Idle animations can be
-//  interrupted by a visitor; the others finish first.
-// -------------------------------------------------------------
-enum DomeState {
-    DOME_IDLE,
-    DOME_FADE_UP,
-    DOME_HOLD,
-    DOME_FADE_DOWN,
-    DOME_PULSE_DOWN,
-    DOME_PULSE_UP,
-    DOME_BOOT,
-    DOME_BORED_PALETTE,
-    DOME_LOOK,
-    DOME_MUMBLE,
-    DOME_PRACTICE,
-    DOME_FALL_ASLEEP,
-    DOME_SLEEP,
-    DOME_WAKE
-};
-
-static DomeState  domeState    = DOME_BOOT;
-static CRGB       fadeColor;
+static DomeState domeState = DOME_BOOT;
 static unsigned long domeStateStart = 0;
-static int        paletteIdx   = 0;
-static int        paletteRound = 0;
 
-static bool isInterruptible(DomeState st) {
-    return st == DOME_PULSE_DOWN || st == DOME_PULSE_UP || st == DOME_BORED_PALETTE ||
-           st == DOME_LOOK || st == DOME_MUMBLE || st == DOME_PRACTICE ||
-           st == DOME_FALL_ASLEEP || st == DOME_SLEEP;
+static const CRGB EYE_CALM(0, 0, EYE_CALM_LEVEL);
+static const CRGB EYE_BORED(90, 0, 160);
+static const CRGB EYE_ASLEEP(0, 0, 30);
+static const CRGB EYE_STAY_AWAY(255, 255, 255);
+static const CRGB EYE_EXTERMINATE(255, 0, 0);
+static const CRGB EYE_SELFTEST(0, 255, 0);
+static const CRGB EYE_DRILL(255, 90, 0);
+
+static CRGB moodColor = EYE_CALM;
+static CRGB talkColor = EYE_CALM;
+static bool talking = false;
+static unsigned long talkStart = 0;
+
+static void setMood(const CRGB &color) { moodColor = color; }
+
+// Show the colour of a message until the sound has finished.
+static void speak(const CRGB &color) {
+    talkColor = color;
+    talking = true;
+    talkStart = millis();
 }
 
-static void showEye(uint8_t brightness) {
-    FastLED.setBrightness(brightness);
-    FastLED.show();
+static uint8_t approach(uint8_t from, uint8_t to) {
+    int diff = (int)to - (int)from;
+    int step = diff / 6;
+    if (step == 0 && diff != 0) step = (diff > 0) ? 1 : -1;
+    return from + step;
 }
 
-// Call once per loop() iteration; advances whatever animation is active.
-// Returns true while an animation is in progress (blocks new events).
+// Call every loop(). Returns true only while the boot sequence runs.
 bool updateDomeFSM() {
-    unsigned long now = millis();
+    const unsigned long now = millis();
 
-    switch (domeState) {
-
-        case DOME_IDLE:
-            return false;   // ready for next event
-
-        // ---- fade up (used for stay-away / exterminate / stalkBlue) ----
-        case DOME_FADE_UP: {
-            unsigned long t = now - domeStateStart;
-            if (t >= FADE_TIME_MS) {
-                showEye(255);
-                domeState = DOME_HOLD; domeStateStart = now;
-            } else {
-                showEye(255UL * t / FADE_TIME_MS);
-            }
-            return true;
+    if (domeState == DOME_BOOT) {
+        static const CRGB bootColors[] = { CRGB(255,0,0), CRGB(255,255,255), CRGB(255,200,0) };
+        static int shown = -1;
+        if (now - domeStateStart >= BOOT_DELAY_MS) {
+            domeState = DOME_IDLE;
+            return false;
         }
-
-        // ---- hold for 2 s then fade down ----
-        case DOME_HOLD:
-            if (now - domeStateStart >= 2000) { domeState = DOME_FADE_DOWN; domeStateStart = now; }
-            return true;
-
-        // ---- fade down then go idle ----
-        case DOME_FADE_DOWN: {
-            unsigned long t = now - domeStateStart;
-            if (t >= FADE_TIME_MS) {
-                showEye(0);
-                domeState = DOME_IDLE;
-                return false;
-            }
-            showEye(255 - 255UL * t / FADE_TIME_MS);
-            return true;
+        int phase = (now - domeStateStart) / BOOT_FLASH_MS;
+        if (phase != shown) {
+            shown = phase;
+            leds[0] = bootColors[phase % 3];
+            FastLED.setBrightness(255);
+            FastLED.show();
         }
+        return true;
+    }
 
-        // ---- eyestalk pulse (dim then bright) ----
-        case DOME_PULSE_DOWN: {
-            unsigned long t = now - domeStateStart;
-            if (t >= PULSE_TIME_MS) {
-                showEye(PULSE_MIN_BRIGHTNESS);
-                domeState = DOME_PULSE_UP; domeStateStart = now;
-            } else {
-                showEye(255 - (255UL - PULSE_MIN_BRIGHTNESS) * t / PULSE_TIME_MS);
-            }
-            return true;
-        }
+    // Keep talking colour at least 2 s, at most 12 s.
+    if (talking && ((now - talkStart >= 2000UL && !mp3Playing) || now - talkStart >= 12000UL)) {
+        talking = false;
+    }
 
-        case DOME_PULSE_UP: {
-            unsigned long t = now - domeStateStart;
-            if (t >= PULSE_TIME_MS) {
-                showEye(255);
-                domeState = DOME_IDLE;
-                return false;
-            }
-            showEye(PULSE_MIN_BRIGHTNESS + (255UL - PULSE_MIN_BRIGHTNESS) * t / PULSE_TIME_MS);
-            return true;
-        }
-
-        // ---- boot animation (RWY flash for BOOT_DELAY_MS) ----
-        case DOME_BOOT: {
-            static unsigned long lastFlip = 0;
-            static int bootPhase = 0;
-            static CRGB bootColors[] = { CRGB::Red, CRGB::White, CRGB::Yellow };
-            if (now - domeStateStart >= BOOT_DELAY_MS) {
-                domeState = DOME_IDLE;
-                return false;
-            }
-            if (now - lastFlip >= 333) {
-                leds[0] = bootColors[bootPhase % 3];
-                FastLED.setBrightness(255);
-                FastLED.show();
-                bootPhase++;
-                lastFlip = now;
-            }
-            return true;
-        }
-
-        // ---- looking around: random brightness steps ----
-        case DOME_LOOK: {
-            static unsigned long lastStep = 0;
-            if (now - domeStateStart >= 5000UL) { showEye(0); domeState = DOME_IDLE; return false; }
-            if (now - lastStep >= 450UL) { showEye(random(20, 200)); lastStep = now; }
-            return true;
-        }
-
-        // ---- mumbling: fast flicker, like talking ----
-        case DOME_MUMBLE: {
-            static unsigned long lastStep = 0;
-            if (now - domeStateStart >= 5000UL) { showEye(0); domeState = DOME_IDLE; return false; }
-            if (now - lastStep >= 120UL) { showEye(random(30, 180)); lastStep = now; }
-            return true;
-        }
-
-        // ---- weapon practice: three bursts of flashes ----
-        case DOME_PRACTICE: {
-            unsigned long t = now - domeStateStart;
-            if (t >= 4500UL) { showEye(0); domeState = DOME_IDLE; return false; }
-            bool burst = (t % 1500UL) < 900UL;
-            showEye((burst && (t % 300UL) < 150UL) ? 255 : 0);
-            return true;
-        }
-
-        // ---- eyelid drops ----
-        case DOME_FALL_ASLEEP: {
-            unsigned long t = now - domeStateStart;
-            if (t >= 6000UL) { domeState = DOME_SLEEP; domeStateStart = now; return true; }
-            showEye(180 - 180UL * t / 6000UL);
-            return true;
-        }
-
-        // ---- asleep: faint breathing until something wakes him ----
-        case DOME_SLEEP: {
-            unsigned long t = (now - domeStateStart) % 5000UL;
-            unsigned long half = (t < 2500UL) ? t : 5000UL - t;
-            showEye(25UL * half / 2500UL);
-            return true;
-        }
-
-        // ---- startled awake: strobe, then hold and fade out ----
-        case DOME_WAKE: {
-            unsigned long t = now - domeStateStart;
-            if (t >= 1200UL) { showEye(255); domeState = DOME_HOLD; domeStateStart = now; return true; }
-            showEye((t % 150UL) < 75UL ? 255 : 0);
-            return true;
-        }
-
-        // ---- bored palette cycle ----
-        case DOME_BORED_PALETTE: {
-            static unsigned long lastSwap = 0;
-            if (now - lastSwap >= 500) {
-                leds[0] = palette[paletteIdx];
-                FastLED.setBrightness(255);
-                FastLED.show();
-                paletteIdx++;
-                if (paletteIdx >= PALETTE_SIZE) {
-                    paletteIdx = 0;
-                    paletteRound++;
-                }
-                lastSwap = now;
-            }
-            if (paletteRound >= 1) {
-                paletteRound = 0;
-                paletteIdx   = 0;
-                domeState = DOME_IDLE;
-                return false;
-            }
-            return true;
-        }
+    static unsigned long lastStep = 0;
+    static uint8_t r = 0, g = 0, b = 0;
+    if (now - lastStep >= 20UL) {
+        lastStep = now;
+        const CRGB &target = talking ? talkColor : moodColor;
+        r = approach(r, target.r);
+        g = approach(g, target.g);
+        b = approach(b, target.b);
+        leds[0] = CRGB(r, g, b);
+        FastLED.setBrightness(255);
+        FastLED.show();
     }
     return false;
-}
-
-// Helpers to kick off an animation
-void startFadeEvent(CRGB color) {
-    leds[0] = color;
-    domeStateStart = millis();
-    domeState = DOME_FADE_UP;
-}
-
-static void startAnimation(DomeState st, CRGB color) {
-    leds[0] = color;
-    domeStateStart = millis();
-    domeState = st;
-}
-
-void startPulse() {
-    leds[0] = CRGB::Blue;
-    domeStateStart = millis();
-    domeState = DOME_PULSE_DOWN;
 }
 
 void changeVolume(int delta) {
@@ -795,6 +645,19 @@ static SoundSet sndSnore       = { 2, { 28, 29 }, 255 };
 static SoundSet sndWake        = { 3, { 30, 31, 32 }, 255 };
 
 void playSound(int track);
+
+static bool inSet(const SoundSet &set, int track) {
+    for (uint8_t i = 0; i < set.count; i++) if (set.tracks[i] == track) return true;
+    return false;
+}
+
+static CRGB colorForTrack(int track) {
+    if (inSet(sndExterminate, track)) return EYE_EXTERMINATE;
+    if (inSet(sndSelfTest, track))    return EYE_SELFTEST;
+    if (inSet(sndPractice, track))    return EYE_DRILL;
+    if (inSet(sndSigh, track) || inSet(sndMumble, track)) return EYE_BORED;
+    return EYE_STAY_AWAY;
+}
 
 static void playRandom(SoundSet &set) {
     uint8_t i = random(set.count);
@@ -898,6 +761,7 @@ static void resetBoredom() {
     lastActivity = millis();
     boredStage = 0;
     asleep = false;
+    setMood(EYE_CALM);
 }
 
 static void updateBoredom() {
@@ -911,18 +775,20 @@ static void updateBoredom() {
         if (now - lastSnore >= SNORE_INTERVAL_MS) { playRandom(sndSnore); lastSnore = now; }
         return;
     }
-    if (domeState != DOME_IDLE || boredStage >= 5) return;
+    if (talking || boredStage >= 5) return;
     if (now - lastActivity < STAGE_MS[boredStage]) return;
 
     switch (boredStage++) {
-        case 0: playRandom(sndSigh);     startAnimation(DOME_LOOK, CRGB::Blue);       break;
-        case 1: playRandom(sndMumble);   startAnimation(DOME_MUMBLE, CRGB::Orange);   break;
-        case 2: playRandom(sndSelfTest); paletteIdx = 0; paletteRound = 0;
-                domeState = DOME_BORED_PALETTE;                                       break;
-        case 3: playRandom(sndPractice); startAnimation(DOME_PRACTICE, CRGB::Red);    break;
+        case 0:
+        case 1:
+            playRandom(boredStage == 1 ? sndSigh : sndMumble);
+            setMood(EYE_BORED);
+            break;
+        case 2: playRandom(sndSelfTest); speak(EYE_SELFTEST); break;
+        case 3: playRandom(sndPractice); speak(EYE_DRILL);    break;
         default:
             playRandom(sndFallAsleep);
-            startAnimation(DOME_FALL_ASLEEP, CRGB::Blue);
+            setMood(EYE_ASLEEP);
             asleep = true;
             lastSnore = now;
             break;
@@ -930,13 +796,13 @@ static void updateBoredom() {
 }
 
 // A visitor: wake up if asleep, otherwise the normal warning.
-static void visitorEvent(CRGB color, SoundSet &set) {
+static void visitorEvent(const CRGB &color, SoundSet &set) {
     if (asleep) {
-        startAnimation(DOME_WAKE, CRGB::White);
         playRandom(sndWake);
+        speak(EYE_STAY_AWAY);
     } else {
-        startFadeEvent(color);
         playRandom(set);
+        speak(color);
     }
     resetBoredom();
 }
@@ -944,7 +810,7 @@ static void visitorEvent(CRGB color, SoundSet &set) {
 void processDomeCmd(int& prevCmd)
 {
     // Only idle animations may be interrupted by a new event
-    bool busy = updateDomeFSM() && !isInterruptible(domeState);
+    bool busy = updateDomeFSM();
 
     int cmd;
     portENTER_CRITICAL(&cmdMux);
@@ -956,20 +822,19 @@ void processDomeCmd(int& prevCmd)
     switch (cmd) {
         case 10:
             DBGLN("Normal - Blue stalk");
-            if (domeState == DOME_IDLE) startFadeEvent(CRGB::Blue);
             prevCmd = cmd;
             break;
 
         case 11:  // stay away
             DBGLN("Stay Away!!");
-            visitorEvent(CRGB::White, sndStayAway);
+            visitorEvent(EYE_STAY_AWAY, sndStayAway);
             setDomeCmd(10);
             prevCmd = 10;
             break;
 
         case 12:  // exterminate
             DBGLN("Exterminate!!");
-            visitorEvent(CRGB::Red, sndExterminate);
+            visitorEvent(EYE_EXTERMINATE, sndExterminate);
             setDomeCmd(10);
             prevCmd = 10;
             break;
@@ -1445,6 +1310,7 @@ void setupWebRoutes() {
         }
 
         playSound(track);
+        speak(colorForTrack(track));
         server.send(200,"text/plain","ok");
     });
 
@@ -1481,6 +1347,7 @@ void setupOTA() {
 // =============================================================
 void setup() {
     Serial.begin(115200);
+    delay(3000);   // let the supply and DFPlayer start first
     DBGLN("\n\n========================================");
     DBG("Dalek firmware : "); DBGLN(FIRMWARE_VERSION);
     DBG("Reset-reden   : "); DBGLN(esp_reset_reason());
@@ -1547,7 +1414,6 @@ void setup() {
 
     xTaskCreatePinnedToCore(motorTask,"motorTask",8192,NULL,1,NULL,0);
     DBGLN("Motor task started on Core 0");
-    startFadeEvent(CRGB::Blue);
 }
 
 // =============================================================
@@ -1560,7 +1426,6 @@ void loop() {
     esp_task_wdt_reset();
 
     static int prevDomeCmd=-1;
-    static unsigned long lastPulse=millis();
     static unsigned long lastHB=millis();
 
     // WiFi state machine: reconnect attempts never block the main loop.
@@ -1596,7 +1461,6 @@ void loop() {
     }
 
     processDomeCmd(prevDomeCmd);
-    unsigned long now=millis();
 
     // While driving he is not bored.
     bool driving; portENTER_CRITICAL(&cmdMux); driving=motorRunning && !displayMode; portEXIT_CRITICAL(&cmdMux);
@@ -1605,8 +1469,6 @@ void loop() {
         resetBoredom();
     }
 
-    if(domeState==DOME_IDLE && now-lastPulse>=PULSE_INTERVAL_MS){startPulse();lastPulse=now;}
     updateBoredom();
     delay(1);
 }
-
