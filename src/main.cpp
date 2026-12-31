@@ -1,5 +1,5 @@
 // =============================================================
-//  main.cpp  -  Dalek ESP32 unified firmware - V0.61
+//  main.cpp  -  Dalek ESP32 unified firmware - V0.63
 //
 //  Consolidates four separate Arduinos into one ESP32:
 //    - dalek_WiFi.ino   (ESP-01)    -> WiFiServer + web UI
@@ -30,6 +30,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <FastLED.h>
+#include <Preferences.h>
 #include <FastAccelStepper.h>
 #include <DFRobotDFPlayerMini.h>
 #include <ArduinoOTA.h>
@@ -37,7 +38,7 @@
 #include "esp_system.h"
 #include "config.h"
 
-static constexpr const char* FIRMWARE_VERSION = "V0.61";
+static constexpr const char* FIRMWARE_VERSION = "V0.63";
 
 // V0.52 WiFi/OTA state
 static bool otaStarted = false;
@@ -97,6 +98,7 @@ CRGB leds[NUM_LEDS];
 
 // Web server on port 80
 WebServer server(80);
+Preferences prefs;          // settings kept in flash
 
 
 // =============================================================
@@ -538,11 +540,11 @@ void motorTask(void* pvParameters) {
 //
 //  Situation                      Eye colour      Tracks
 //  Boot                           red/white/yellow 3,17,18
-//  Calm (default)                 blue            -
+//  Rest (after speaking: 5 s fade) green          -
 //  "Stay away" (<= 50 cm)         white           4,14,15,16
 //  "Exterminate" (<= 30 cm)       red             1,11,12,13
 //  Bored: sigh and mumble         purple          3,10,17-20
-//  Bored: self test               green           21,22,23
+//  Bored: self test               cyan            21,22,23
 //  Bored: weapon drill            orange          24,25,26
 //  Asleep (snoring)               very dim blue   27,28,29
 //  Woken up                       white           30,31,32
@@ -552,24 +554,30 @@ enum DomeState { DOME_IDLE, DOME_BOOT };
 static DomeState domeState = DOME_BOOT;
 static unsigned long domeStateStart = 0;
 
-static const CRGB EYE_CALM(0, 0, EYE_CALM_LEVEL);
+static const CRGB EYE_REST(0, EYE_REST_LEVEL, 0);
 static const CRGB EYE_BORED(90, 0, 160);
 static const CRGB EYE_ASLEEP(0, 0, 30);
 static const CRGB EYE_STAY_AWAY(255, 255, 255);
 static const CRGB EYE_EXTERMINATE(255, 0, 0);
-static const CRGB EYE_SELFTEST(0, 255, 0);
+static const CRGB EYE_SELFTEST(0, 200, 255);
 static const CRGB EYE_DRILL(255, 90, 0);
 
-static CRGB moodColor = EYE_CALM;
-static CRGB talkColor = EYE_CALM;
+static CRGB moodColor = EYE_REST;
+static CRGB talkColor = EYE_REST;
+static CRGB fadeFrom = EYE_REST;
+static unsigned long fadeStart = 0;
+static bool fading = false;
+static const char* talkName = "Rust";   // shown on the web page
 static bool talking = false;
 static unsigned long talkStart = 0;
 
 static void setMood(const CRGB &color) { moodColor = color; }
 
 // Show the colour of a message until the sound has finished.
-static void speak(const CRGB &color) {
+static void speak(const CRGB &color, const char* name) {
     talkColor = color;
+    talkName = name;
+    fading = false;
     talking = true;
     talkStart = millis();
 }
@@ -605,21 +613,38 @@ bool updateDomeFSM() {
     // Keep talking colour at least 2 s, at most 12 s.
     if (talking && ((now - talkStart >= 2000UL && !mp3Playing) || now - talkStart >= 12000UL)) {
         talking = false;
+        fading = true;             // slowly back to the resting colour
+        fadeStart = now;
+        fadeFrom = leds[0];
     }
 
     static unsigned long lastStep = 0;
     static uint8_t r = 0, g = 0, b = 0;
     if (now - lastStep >= 20UL) {
         lastStep = now;
-        const CRGB &target = talking ? talkColor : moodColor;
-        r = approach(r, target.r);
-        g = approach(g, target.g);
-        b = approach(b, target.b);
+        if (fading && now - fadeStart < EYE_RETURN_MS) {
+            const long t = now - fadeStart;
+            r = fadeFrom.r + (long)(moodColor.r - fadeFrom.r) * t / (long)EYE_RETURN_MS;
+            g = fadeFrom.g + (long)(moodColor.g - fadeFrom.g) * t / (long)EYE_RETURN_MS;
+            b = fadeFrom.b + (long)(moodColor.b - fadeFrom.b) * t / (long)EYE_RETURN_MS;
+        } else {
+            fading = false;
+            const CRGB &target = talking ? talkColor : moodColor;
+            r = approach(r, target.r);
+            g = approach(g, target.g);
+            b = approach(b, target.b);
+        }
         leds[0] = CRGB(r, g, b);
         FastLED.setBrightness(255);
         FastLED.show();
     }
     return false;
+}
+
+// Some DFPlayer modules drop a command that follows too quickly.
+static void setPlayerVolume(int level) {
+    mp3.volume(level);
+    delay(60);
 }
 
 void changeVolume(int delta) {
@@ -628,7 +653,14 @@ void changeVolume(int delta) {
     volume = constrain(volume + delta, 0, 30);
     available = dfplayerAvailable;
     portEXIT_CRITICAL(&cmdMux);
-    if (available) mp3.volume(volume);
+    prefs.putInt("volume", volume);      // survives a reboot
+    if (available) {
+        setPlayerVolume(volume);
+        // Check what the module itself reports.
+        const int actual = mp3.readVolume();
+        DBG("[MP3] volume gevraagd "); DBG(volume);
+        DBG(", module meldt "); DBGLN(actual);
+    }
 }
 
 // -- Sound variants: one is picked at random, never twice in a row
@@ -677,10 +709,9 @@ void playSound(int track) {
     if (!se || !available) return;
     if (track < 1 || track > 255) return;
 
-    bool loud = false, snore = false;
-    for (uint8_t i = 0; i < sndExterminate.count; i++) loud |= (track == sndExterminate.tracks[i]);
+    bool snore = false;
     for (uint8_t i = 0; i < sndSnore.count; i++) snore |= (track == sndSnore.tracks[i]);
-    mp3.volume(loud ? SND_EXTERMINATE_VOLUME : (snore ? volume / 2 : volume));
+    setPlayerVolume(snore ? volume / 2 : volume);
     mp3.playFolder(SND_FOLDER, track);
 
     portENTER_CRITICAL(&cmdMux);
@@ -761,7 +792,7 @@ static void resetBoredom() {
     lastActivity = millis();
     boredStage = 0;
     asleep = false;
-    setMood(EYE_CALM);
+    setMood(EYE_REST);
 }
 
 static void updateBoredom() {
@@ -782,10 +813,10 @@ static void updateBoredom() {
         case 0:
         case 1:
             playRandom(boredStage == 1 ? sndSigh : sndMumble);
-            setMood(EYE_BORED);
+            speak(EYE_BORED, boredStage == 1 ? "Zuchten" : "Mopperen");
             break;
-        case 2: playRandom(sndSelfTest); speak(EYE_SELFTEST); break;
-        case 3: playRandom(sndPractice); speak(EYE_DRILL);    break;
+        case 2: playRandom(sndSelfTest); speak(EYE_SELFTEST, "Zelftest"); break;
+        case 3: playRandom(sndPractice); speak(EYE_DRILL, "Wapenoefening");    break;
         default:
             playRandom(sndFallAsleep);
             setMood(EYE_ASLEEP);
@@ -799,10 +830,10 @@ static void updateBoredom() {
 static void visitorEvent(const CRGB &color, SoundSet &set) {
     if (asleep) {
         playRandom(sndWake);
-        speak(EYE_STAY_AWAY);
+        speak(EYE_STAY_AWAY, "Wakker geschrokken");
     } else {
         playRandom(set);
-        speak(color);
+        speak(color, &set == &sndExterminate ? "Exterminate" : "Stay away");
     }
     resetBoredom();
 }
@@ -1069,6 +1100,7 @@ button:disabled{opacity:.45;cursor:not-allowed;transform:none}
   <div class="card" style="margin-top:14px">
     <h2>SYSTEEM</h2>
     <div class="info">
+      <div class="info-row"><span class="label">Routine</span><span id="routine">---</span></div>
       <div class="info-row"><span class="label">IP</span><span id="ip">---</span></div>
       <div class="info-row"><span class="label">WiFi RSSI</span><span id="rssi">---</span></div>
       <div class="info-row"><span class="label">Kanaal</span><span id="channel">---</span></div>
@@ -1179,6 +1211,7 @@ async function poll(){
 
     document.getElementById('v').textContent=d.volume;
     document.getElementById('version').textContent=d.version;
+    document.getElementById('routine').textContent=d.routine||'---';
     document.getElementById('ip').textContent=d.ip||'---';
     document.getElementById('rssi').textContent=d.wifi?d.rssi+' dBm':'---';
     document.getElementById('channel').textContent=d.wifi?d.channel:'---';
@@ -1219,6 +1252,14 @@ void handleRoot() {
     server.send(200,"text/html",page);
 }
 
+static const char* currentRoutine() {
+    if (domeState == DOME_BOOT) return "Opstarten";
+    if (talking) return talkName;
+    if (asleep) return "Slapen";
+    if (motorRunning && !displayMode) return "Rijden";
+    return "Rust";
+}
+
 void handleStatus() {
     if (!checkLogin()) return;
     bool dm,mr,se,df,playing;
@@ -1229,14 +1270,14 @@ void handleStatus() {
     r=rightCM; c=centerCM; l=leftCM; df=dfplayerAvailable;
     playing=mp3Playing; track=mp3CurrentTrack;
     portEXIT_CRITICAL(&cmdMux);
-    char json[512];
+    char json[640];
     bool wifi = (WiFi.status() == WL_CONNECTED);
     String ip = wifi ? WiFi.localIP().toString() : String();
     snprintf(json,sizeof(json),
-        "{\"version\":\"%s\",\"display\":%s,\"motors\":%s,\"sound\":%s,\"dfplayer\":%s,\"playing\":%s,\"track\":%d,\"volume\":%d,\"right\":%ld,\"center\":%ld,\"left\":%ld,\"wifi\":%s,\"ip\":\"%s\",\"rssi\":%d,\"channel\":%d,\"uptime\":%lu}",
+        "{\"version\":\"%s\",\"display\":%s,\"motors\":%s,\"sound\":%s,\"dfplayer\":%s,\"playing\":%s,\"track\":%d,\"volume\":%d,\"right\":%ld,\"center\":%ld,\"left\":%ld,\"wifi\":%s,\"ip\":\"%s\",\"rssi\":%d,\"channel\":%d,\"uptime\":%lu,\"routine\":\"%s\"}",
         FIRMWARE_VERSION,dm?"true":"false",mr?"true":"false",se?"true":"false",df?"true":"false",
         playing?"true":"false",track,vol,r,c,l,wifi?"true":"false",ip.c_str(),
-        wifi?(int)WiFi.RSSI():0,wifi?(int)WiFi.channel():0,millis()/1000UL);
+        wifi?(int)WiFi.RSSI():0,wifi?(int)WiFi.channel():0,millis()/1000UL,currentRoutine());
     server.send(200,"application/json",json);
 }
 
@@ -1310,7 +1351,7 @@ void setupWebRoutes() {
         }
 
         playSound(track);
-        speak(colorForTrack(track));
+        speak(colorForTrack(track), "Handmatig geluid");
         server.send(200,"text/plain","ok");
     });
 
@@ -1356,6 +1397,9 @@ void setup() {
            .setCorrection(Typical8mmPixel);
     FastLED.clear(true);
 
+    prefs.begin("dalek");
+    volume = constrain(prefs.getInt("volume", DEFAULT_VOLUME), 0, 30);
+
     Serial2.begin(9600, SERIAL_8N1, PIN_DFPLAYER_RX, PIN_DFPLAYER_TX);
     bool dfOK=false;
     int retries=10;
@@ -1364,7 +1408,7 @@ void setup() {
         else {DBGLN("DFPlayer not ready, retrying...");delay(250);}
     }
     portENTER_CRITICAL(&cmdMux); dfplayerAvailable=dfOK; if(!dfOK) soundEnabled=false; portEXIT_CRITICAL(&cmdMux);
-    if(dfOK){mp3.volume(DEFAULT_VOLUME);DBGLN("DFPlayer      : OK");}
+    if(dfOK){mp3.volume(volume);DBGLN("DFPlayer      : OK");}
     else DBGLN("DFPlayer      : NIET GEVONDEN — geluid uitgeschakeld");
 
     // Ultrasonic pin mapping: GPIO32 trigger, GPIO34 right PWM,
@@ -1384,6 +1428,7 @@ void setup() {
     while(updateDomeFSM()) { yield(); }
     DBGLN("Boot complete");
     playRandom(sndSigh);
+    speak(EYE_BORED, "Opstarten");
 
     DBGLN("----------------------------------------");
     DBG("WiFi SSID     : "); DBGLN(WIFI_SSID);

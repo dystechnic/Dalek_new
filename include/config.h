@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================
-//  config.h - Dalek ESP32 unified firmware - V0.61
+//  config.h - Dalek ESP32 unified firmware - V0.62
 //
 //  Edit pin assignments, thresholds and motor flags here.
 //
@@ -118,7 +118,6 @@
 // =============================================================
 
 #define DEFAULT_VOLUME               25
-#define SND_EXTERMINATE_VOLUME       30
 // Boredom stages: time since the last visitor
 #define BORED_SIGH_MS             120000UL  //  2 min
 #define BORED_MUMBLE_MS           300000UL  //  5 min
@@ -128,7 +127,8 @@
 #define SNORE_INTERVAL_MS         120000UL  // while asleep
 #define BOOT_DELAY_MS                6000UL  // boot flashing, total
 #define BOOT_FLASH_MS                1000UL  // time per colour
-#define EYE_CALM_LEVEL                 160   // calm blue, 0-255
+#define EYE_REST_LEVEL                 160   // resting green, 0-255
+#define EYE_RETURN_MS               5000UL  // fade back after speaking
 
 // =============================================================
 //  DFPLAYER FILES
