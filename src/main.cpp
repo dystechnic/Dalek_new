@@ -1,5 +1,5 @@
 // =============================================================
-//  main.cpp  -  Dalek ESP32 unified firmware - V0.66
+//  main.cpp  -  Dalek ESP32 unified firmware - V0.67
 //
 //  Consolidates four separate Arduinos into one ESP32:
 //    - dalek_WiFi.ino   (ESP-01)    -> WiFiServer + web UI
@@ -38,7 +38,7 @@
 #include "esp_system.h"
 #include "config.h"
 
-static constexpr const char* FIRMWARE_VERSION = "V0.66";
+static constexpr const char* FIRMWARE_VERSION = "V0.67";
 
 // V0.52 WiFi/OTA state
 static bool otaStarted = false;
@@ -611,6 +611,19 @@ static uint8_t approach(uint8_t from, uint8_t to) {
     return from + step;
 }
 
+// Dome lamps (via TIP120): flicker while a sound is being spoken.
+static void updateDomeLights(unsigned long now) {
+    static unsigned long nextStep = 0;
+    static bool on = false;
+    if (!(talking && mp3Playing)) {
+        on = false;
+    } else if (now >= nextStep) {
+        on = !on;
+        nextStep = now + random(60, 160);
+    }
+    digitalWrite(PIN_DOME_LIGHTS, on ? HIGH : LOW);
+}
+
 // Call every loop(). Returns true only while the boot sequence runs.
 bool updateDomeFSM() {
     const unsigned long now = millis();
@@ -630,6 +643,8 @@ bool updateDomeFSM() {
         showEye(leds[0].r, leds[0].g, leds[0].b);
         return true;
     }
+
+    updateDomeLights(now);
 
     // Talking ends with the sound (at least 1 s, at most 10 s).
     if (talking && ((now - talkStart >= 1000UL && !mp3Playing) || now - talkStart >= 10000UL)) {
@@ -1430,6 +1445,8 @@ void setup() {
     DBG("Reset-reden   : "); DBGLN(esp_reset_reason());
 
     neopixelWrite(PIN_LED_DATA, 0, 0, 0);   // eye off
+    pinMode(PIN_DOME_LIGHTS, OUTPUT);
+    digitalWrite(PIN_DOME_LIGHTS, LOW);
 
     prefs.begin("dalek");
     volume = constrain(prefs.getInt("volume", DEFAULT_VOLUME), 0, 30);

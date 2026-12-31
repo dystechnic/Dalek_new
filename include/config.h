@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================
-//  config.h - Dalek ESP32 unified firmware - V0.62
+//  config.h - Dalek ESP32 unified firmware - V0.67
 //
 //  Edit pin assignments, thresholds and motor flags here.
 //
@@ -85,6 +85,7 @@
 // -- FastLED WS2811 eyestalk ----------------------------------
 #define PIN_LED_DATA         4
 #define NUM_LEDS             1
+#define PIN_DOME_LIGHTS      23   // via 1k to the TIP120 base
 #define LED_CHIPSET         WS2811
 #define LED_COLOR_ORDER     RGB
 
